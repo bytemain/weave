@@ -16,7 +16,7 @@ const syDoc = `{"ID":"root","Type":"NodeDocument","Properties":{"id":"root"},"Ch
 func TestDocumentBlocksMergeAcrossDevices(t *testing.T) {
 	c := newCluster(t, 3)
 	for _, d := range c.devs {
-		d.Mergers = Mergers{".sy": symerge.Merge}
+		d.Mergers = Mergers{Content: map[string]ContentMerger{".sy": symerge.Merge}}
 	}
 	c.wts[0].Files["n/doc.sy"] = []byte(syDoc)
 	c.settle()

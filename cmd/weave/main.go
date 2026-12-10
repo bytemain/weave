@@ -36,7 +36,10 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	d.Mergers = core.Mergers{".sy": symerge.Merge}
+	d.Mergers = core.Mergers{
+		Docs:    map[string]core.DocMerger{".sy": symerge.Docs{}},
+		Content: map[string]core.ContentMerger{".sy": symerge.Merge},
+	}
 	r, err := d.Sync()
 	if err != nil {
 		fatal(err)

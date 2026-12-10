@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -77,11 +78,65 @@ func (d *Device) scan() (Files, map[string]Stat, error) {
 		files[p] = e.Hash
 		index[p] = e
 	}
+	if err := d.recordDocs(files); err != nil {
+		return nil, nil, err
+	}
 	data, err := json.Marshal(index)
 	if err != nil {
 		return nil, nil, err
 	}
 	return files, stats, d.Local.S.Put(localIndexKey, data)
+}
+
+// recordDocs carries the sidecar files of the current head into files and
+// records, for every document that changed since the head, the operations
+// that describe the change.
+func (d *Device) recordDocs(files Files) error {
+	headFiles := Files{}
+	if d.head != "" {
+		c, err := d.Local.GetCommit(d.head)
+		if err != nil {
+			return err
+		}
+		if headFiles, err = d.Local.Files(c.Tree); err != nil {
+			return err
+		}
+	}
+	for p, h := range headFiles {
+		if strings.HasPrefix(p, SidecarDir) {
+			files[p] = h
+		}
+	}
+	var changed []string
+	for p, h := range files {
+		if d.Mergers.Docs[path.Ext(p)] != nil && !strings.HasPrefix(p, SidecarDir) && headFiles[p] != h {
+			changed = append(changed, p)
+		}
+	}
+	sort.Strings(changed)
+	for _, p := range changed {
+		m := d.Mergers.Docs[path.Ext(p)]
+		data, err := d.Local.Get(files[p])
+		if err != nil {
+			return err
+		}
+		id := m.DocID(data)
+		if id == "" {
+			continue
+		}
+		batches, err := d.Local.batches(files, id)
+		if err != nil {
+			return err
+		}
+		name, batch, ok := m.Record(d.ID, batches, data)
+		if !ok || name == "" {
+			continue
+		}
+		if files[opsDir(id)+name], err = d.Local.PutBlob(batch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type pending struct {
@@ -104,14 +159,14 @@ func (d *Device) apply(localFiles Files, stats map[string]Stat, to Hash) (int, e
 	write := map[string][]byte{}
 	var remove []string
 	for p, h := range target {
-		if localFiles[p] != h {
+		if localFiles[p] != h && !strings.HasPrefix(p, SidecarDir) {
 			if write[p], err = d.Local.Get(h); err != nil {
 				return 0, err
 			}
 		}
 	}
 	for p := range localFiles {
-		if _, ok := target[p]; !ok {
+		if _, ok := target[p]; !ok && !strings.HasPrefix(p, SidecarDir) {
 			remove = append(remove, p)
 		}
 	}
@@ -196,6 +251,9 @@ func (d *Device) recoverPending() error {
 		return HashOf(b), err
 	}
 	for p, h := range toFiles {
+		if strings.HasPrefix(p, SidecarDir) {
+			continue
+		}
 		cur, err := current(p)
 		if err != nil {
 			return err
@@ -207,7 +265,7 @@ func (d *Device) recoverPending() error {
 		}
 	}
 	for p, h := range fromFiles {
-		if _, ok := toFiles[p]; ok {
+		if _, ok := toFiles[p]; ok || strings.HasPrefix(p, SidecarDir) {
 			continue
 		}
 		cur, err := current(p)

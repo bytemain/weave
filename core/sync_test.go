@@ -142,7 +142,7 @@ func TestIndependentMergesAreIdentical(t *testing.T) {
 	if len(m.Parents) != 2 || m.Device != "" {
 		t.Fatalf("not a clean merge commit: %+v", m)
 	}
-	again, err := c.devs[1].Local.Merge(m.Parents[1], m.Parents[0], nil)
+	again, err := c.devs[1].Local.Merge(m.Parents[1], m.Parents[0], Mergers{})
 	if err != nil || again != h0 {
 		t.Fatalf("merge is not symmetric: %s vs %s (%v)", again, h0, err)
 	}

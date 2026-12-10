@@ -3,6 +3,7 @@ package core
 import (
 	"path"
 	"sort"
+	"strings"
 )
 
 // ContentMerger merges two versions of one file that both changed since
@@ -13,8 +14,34 @@ import (
 // for the same three inputs.
 type ContentMerger func(base, first, second []byte) (merged []byte, lossy, ok bool)
 
-// Mergers maps a file extension (".sy") to its merger.
-type Mergers map[string]ContentMerger
+// DocMerger merges documents of one file type through operation sets
+// instead of comparing three versions. The engine keeps each document's
+// operation batches as files beside the data, under SidecarDir, where the
+// ordinary tree merge unions them.
+type DocMerger interface {
+	// DocID is the document's stable identity ("" if it has none). It
+	// survives renames and moves of the file.
+	DocID(data []byte) string
+	// Record describes how the document changed, given the batches so far.
+	// An empty name means there is nothing to record.
+	Record(device string, batches map[string][]byte, data []byte) (name string, batch []byte, ok bool)
+	// Merge returns the document of the union of both batch sets. It must
+	// refuse (ok=false) unless each set really describes its document.
+	Merge(first, second map[string][]byte, firstDoc, secondDoc []byte) (merged []byte, lossy, ok bool)
+}
+
+// SidecarDir holds engine files that travel in commits but are never written
+// to the worktree.
+const SidecarDir = ".weave/"
+
+func opsDir(docID string) string { return SidecarDir + "ops/" + docID + "/" }
+
+// Mergers says how to merge file types, by extension (".sy"). Docs are
+// tried first; Content is the three-way fallback.
+type Mergers struct {
+	Content map[string]ContentMerger
+	Docs    map[string]DocMerger
+}
 
 type side struct {
 	commit Hash
@@ -73,9 +100,15 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 		case s == "":
 			res = f
 		default:
-			merged, lossy, ok, err := o.mergeContent(mergers[path.Ext(p)], b, f, s)
+			merged, lossy, ok, err := o.mergeDoc(mergers.Docs[path.Ext(p)], first.files, second.files, f, s)
 			if err != nil {
 				return nil, nil, err
+			}
+			if !ok {
+				merged, lossy, ok, err = o.mergeContent(mergers.Content[path.Ext(p)], b, f, s)
+				if err != nil {
+					return nil, nil, err
+				}
 			}
 			if ok {
 				res = merged
@@ -91,6 +124,54 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 		}
 	}
 	return out, losers, nil
+}
+
+// batches reads a document's operation batches out of a file set.
+func (o Objects) batches(files Files, docID string) (map[string][]byte, error) {
+	dir := opsDir(docID)
+	out := map[string][]byte{}
+	for p, h := range files {
+		if strings.HasPrefix(p, dir) {
+			data, err := o.Get(h)
+			if err != nil {
+				return nil, err
+			}
+			out[p[len(dir):]] = data
+		}
+	}
+	return out, nil
+}
+
+func (o Objects) mergeDoc(m DocMerger, first, second Files, f, s Hash) (Hash, bool, bool, error) {
+	if m == nil {
+		return "", false, false, nil
+	}
+	fd, err := o.Get(f)
+	if err != nil {
+		return "", false, false, err
+	}
+	sd, err := o.Get(s)
+	if err != nil {
+		return "", false, false, err
+	}
+	id := m.DocID(fd)
+	if id == "" || id != m.DocID(sd) {
+		return "", false, false, nil
+	}
+	fb, err := o.batches(first, id)
+	if err != nil {
+		return "", false, false, err
+	}
+	sb, err := o.batches(second, id)
+	if err != nil {
+		return "", false, false, err
+	}
+	merged, lossy, ok := m.Merge(fb, sb, fd, sd)
+	if !ok {
+		return "", false, false, nil
+	}
+	h, err := o.PutBlob(merged)
+	return h, lossy, true, err
 }
 
 func (o Objects) mergeContent(m ContentMerger, b, f, s Hash) (Hash, bool, bool, error) {

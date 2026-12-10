@@ -23,14 +23,41 @@ storage (S3/WebDAV), end-to-end encryption, devices may be offline for weeks.
   nothing can merge, the later commit wins and the other version is recorded
   as a `Loser` and stays reachable in history.
 
+## Documents: a block CRDT
+
+A `.sy` document is the result of a set of operations (`put`, `move`, `del`
+on blocks, addressed by block ID). Operations are totally ordered by
+(Lamport, device); each batch carries a version vector, so "did A see B" is
+decidable. Materializing a set is a pure function: sort, replay, skip a move
+that would create a loop, and ignore a deletion that did not see an edit to
+that block or anything beneath it. Sibling order uses fractional position
+strings. Two devices with the same set hold the same bytes; merging is set
+union.
+
+Operations do not need the editor's cooperation: `Ingest` diffs the document
+on disk against what the set describes and emits the operations. When the
+kernel later hands over its transactions directly, they enter the same set.
+
+Batches travel as files in the commit tree under `.weave/ops/<docID>/`, never
+written to the worktree. The ordinary tree merge unions them, transfer and
+dedup come for free, and the document ID (root block ID) is independent of
+the file path. At merge time the engine checks that each side's operations
+really render to that side's file; if not (something edited without
+recording), the three-way merge takes over and the next edit re-aligns the
+operations.
+
 ## Status
 
 - [x] store (mem, dir), objects, commit graph, per-device heads
 - [x] sync with deterministic three-way merge; randomized simulation test
-- [ ] `.sy` block-level merge (JSON node tree keyed by block ID)
+- [x] `.sy` block-level three-way merge (JSON node tree keyed by block ID)
+- [x] directory worktree: stat cache, guarded apply, crash recovery
+- [x] block CRDT for `.sy`, integrated in sync through sidecar batches
+- [ ] live relay: push batches between online devices in seconds
+- [ ] text CRDT inside a block (today: last writer wins per block, loser kept)
+- [ ] same document moved on one side and edited on the other (path vs ID)
 - [ ] attribute view (database) row/cell merge
-- [ ] directory worktree: stat cache, atomic apply with journal
+- [ ] op-set compaction once all devices have seen a prefix
 - [ ] content-defined chunking, packs, Merkle-descending diff and transfer
 - [ ] encryption
-- [ ] op log + tree CRDT for blocks, live relay, text CRDT inside blocks
 - [ ] history pruning / GC
