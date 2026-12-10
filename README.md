@@ -31,6 +31,29 @@ merged, lossy, ok := symerge.Merge(base, first, second)
 
 [DESIGN.md](DESIGN.md) describes the model and what is and is not done.
 
+## Numbers
+
+20,000 documents plus 1,000 attachments (231 MB), a local directory as the
+remote, one run each on a shared 8-core VM, so read them as rough. dejavu is
+its master of 2026-12-10 with encryption and compression on; weave ran
+without encryption.
+
+| | weave | dejavu |
+| --- | --- | --- |
+| Sync with nothing changed | 0.6 s, 2 requests | 0.4 s, 2 downloads |
+| Sync after editing one document | 0.6-1.3 s, 10 uploads | 1.0 s, 6 uploads, 12 downloads |
+| Another device pulls that edit | 0.8-1.3 s, 19 downloads | 1.0 s, 12 downloads, 3 uploads |
+| First upload | 46-74 s, 21 k objects | 66 s, 42 k objects |
+| New device, full download | 34-61 s, 22 k downloads | 131 s, 42 k downloads |
+| Remote size | 239 MB | 264 MB |
+
+Day-to-day sync is not faster than dejavu, which is already good at it. What
+weave adds is in merging: two devices editing the same document lose nothing,
+there is no cloud lock, and an interrupted sync resumes.
+
+`symerge.Merge` on real documents (26 KB on average): about 10 ms each
+(`go test ./symerge -bench Merge`).
+
 ## Try it
 
 ```sh
