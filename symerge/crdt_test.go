@@ -170,3 +170,60 @@ func TestCRDTConvergesOnRealDocuments(t *testing.T) {
 	}
 	t.Logf("%d ops exchanged", totalOps)
 }
+
+// Two devices type in different places of the same paragraph: both edits
+// are in the result. Typing over the same word: one wins, and it is flagged.
+func TestCRDTTextInsideOneBlock(t *testing.T) {
+	base := mk("a:The quick brown fox", "b:two")
+	checkCRDT(t, base, mk("a:The very quick brown fox", "b:two"), mk("a:The quick brown fox jumps", "b:two"),
+		mk("a:The very quick brown fox jumps", "b:two"))
+	checkCRDT(t, base, mk("a:The quick brown fox", "b:two!"), mk("a:A quick brown fox", "b:two"),
+		mk("a:A quick brown fox", "b:two!"))
+	// Chinese text is merged character by character too.
+	base = mk("a:今天天气很好")
+	checkCRDT(t, base, mk("a:今天上海天气很好"), mk("a:今天天气很好，适合散步"), mk("a:今天上海天气很好，适合散步"))
+
+	// Same word replaced on both sides.
+	ra, rb := NewReplica("a"), NewReplica("b")
+	rb.Set.Add(ingest(t, ra, mk("a:The quick brown fox")))
+	ba := ingest(t, ra, mk("a:The slow brown fox"))
+	bb := ingest(t, rb, mk("a:The fast brown fox"))
+	ra.Set.Add(bb)
+	rb.Set.Add(ba)
+	sa, sb := ra.Set.Materialize(), rb.Set.Materialize()
+	if x, y := sa.Render(nil), sb.Render(nil); !bytes.Equal(x, y) {
+		t.Fatalf("replicas differ:\n%s\n%s", x, y)
+	}
+	if c := sa.Conflicts(); len(c) != 1 || c[0] != "a" {
+		t.Fatalf("conflicts = %v, document %s", c, sa.Render(nil))
+	}
+	// The next edit, made having seen both, settles it.
+	bc := ingest(t, ra, mk("a:The slow and fast brown fox"))
+	rb.Set.Add(bc)
+	if c := rb.Set.Materialize().Conflicts(); len(c) != 0 {
+		t.Fatalf("conflict not settled: %v", c)
+	}
+}
+
+// Three devices edit the same paragraph at once.
+func TestCRDTThreeWayTextConverges(t *testing.T) {
+	base := mk("a:one two three four five")
+	docs := [][]byte{mk("a:ONE two three four five"), mk("a:one two THREE four five"), mk("a:one two three four FIVE")}
+	reps := []*Replica{NewReplica("a"), NewReplica("b"), NewReplica("c")}
+	first := ingest(t, reps[0], base)
+	reps[1].Set.Add(first)
+	reps[2].Set.Add(first)
+	var batches []Batch
+	for i, r := range reps {
+		batches = append(batches, ingest(t, r, docs[i]))
+	}
+	want := string(mk("a:ONE two THREE four FIVE"))
+	for i, r := range reps {
+		for j := range batches { // each replica receives in a different order
+			r.Set.Add(batches[(i+j)%3])
+		}
+		if got := string(r.Set.Materialize().Render(nil)); got != want {
+			t.Fatalf("replica %d: %s", i, got)
+		}
+	}
+}

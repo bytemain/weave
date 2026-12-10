@@ -69,35 +69,22 @@ func (Docs) Merge(first, second map[string][]byte, firstDoc, secondDoc []byte) (
 			union.ops[o.id] = o
 		}
 	}
-	// Two writes to the same block that did not see each other: one of
-	// them is not in the result. Report it so the engine keeps that version
-	// findable.
+	// Where concurrent edits collided inside a block, one side's change is
+	// not in the result. Report collisions this merge introduced, so the
+	// engine keeps that version findable.
+	st := union.Materialize()
+	known := map[string]bool{}
+	for _, id := range fs.Materialize().Conflicts() {
+		known[id] = true
+	}
+	for _, id := range ss.Materialize().Conflicts() {
+		known[id] = true
+	}
 	lossy := false
-	puts := map[string][2][]*opRef{} // per block: puts only first has, puts only second has
-	for _, o := range union.ops {
-		if o.Kind != opPut {
-			continue
-		}
-		inF, inS := fs.ops[o.id] != nil, ss.ops[o.id] != nil
-		if inF == inS {
-			continue
-		}
-		pair := puts[o.Block]
-		if inF {
-			pair[0] = append(pair[0], o)
-		} else {
-			pair[1] = append(pair[1], o)
-		}
-		puts[o.Block] = pair
-	}
-	for _, pair := range puts {
-		for _, a := range pair[0] {
-			for _, b := range pair[1] {
-				if !a.saw(b) && !b.saw(a) && !samePut(&a.Op, &b.Op) {
-					lossy = true
-				}
-			}
+	for _, id := range st.Conflicts() {
+		if !known[id] {
+			lossy = true
 		}
 	}
-	return union.Materialize().Render(firstDoc), lossy, true
+	return st.Render(firstDoc), lossy, true
 }

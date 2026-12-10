@@ -55,7 +55,8 @@ operations.
 - [x] block CRDT for `.sy`, integrated in sync through sidecar batches
 - [x] live sync: relay announces news, devices sync within a fraction of a second
 - [ ] carry the op batches on the relay itself, for delivery before upload
-- [ ] text CRDT inside a block (today: last writer wins per block, loser kept)
+- [x] text inside a block: concurrent edits merge character by character; a true collision keeps the later edit and flags the block
+- [ ] formatting-aware rich text merge (styled spans are single tokens today)
 - [ ] same document moved on one side and edited on the other (path vs ID)
 - [ ] attribute view (database) row/cell merge
 - [ ] op-set compaction once all devices have seen a prefix

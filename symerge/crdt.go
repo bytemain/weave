@@ -105,8 +105,14 @@ func (s *Set) Add(b Batch) {
 func (s *Set) Len() int { return len(s.ops) }
 
 type sblock struct {
-	id       string
-	own      *opRef // latest put
+	id  string
+	own *opRef // latest put
+	// eff is the block's content: the latest put, or, when puts did not see
+	// each other, their merge. contrib are the puts it was made from.
+	eff      *Op
+	contrib  []*opRef
+	puts     []*opRef
+	conflict bool   // concurrent puts changed the same thing; the later ID won
 	place    *opRef // latest move that took effect
 	del      *opRef // latest deletion that stands
 	children []string
@@ -181,7 +187,7 @@ func (s *Set) Materialize() *State {
 		b := get(o.Block)
 		switch o.Kind {
 		case opPut:
-			b.own = o
+			st.put(b, o)
 		case opMove:
 			if o.Parent == "" {
 				if st.Root == "" {
@@ -236,6 +242,89 @@ func (s *Set) Materialize() *State {
 	return st
 }
 
+// put folds one more put into a block. A put that saw everything the
+// current content was made from replaces it. Otherwise the two are merged
+// against the latest version the newcomer did see: attributes key by key,
+// inline content token by token.
+func (st *State) put(b *sblock, o *opRef) {
+	defer func() {
+		b.own = o
+		b.puts = append(b.puts, o)
+	}()
+	sawAll := true
+	for _, c := range b.contrib {
+		if !o.saw(c) {
+			sawAll = false
+			break
+		}
+	}
+	if b.eff == nil || sawAll {
+		b.eff, b.contrib, b.conflict = &o.Op, []*opRef{o}, false
+		return
+	}
+	var anc *Op
+	for i := len(b.puts) - 1; i >= 0; i-- {
+		if o.saw(b.puts[i]) {
+			anc = &b.puts[i].Op
+			break
+		}
+	}
+	merged := *b.eff
+	m := &merger{}
+	var ancOwn *value
+	var ancPre []json.RawMessage
+	if anc != nil {
+		ancOwn, _ = parse(anc.Own)
+		ancPre = anc.Pre
+	}
+	newOwn, err1 := parse(o.Own)
+	curOwn, err2 := parse(b.eff.Own)
+	if err1 != nil || err2 != nil {
+		b.eff, b.conflict = &o.Op, true
+		b.contrib = append(b.contrib, o)
+		return
+	}
+	merged.Own = json.RawMessage(m.mergeObject(ancOwn, newOwn, curOwn, 0).String())
+	merged.ChildPos = o.ChildPos
+	merged.Post = o.Post
+	conflict := m.lossy || !sameRaw(o.Post, b.eff.Post)
+	if pre, c, ok := mergeInline(ancPre, o.Pre, b.eff.Pre); ok {
+		merged.Pre = pre
+		conflict = conflict || c
+	} else {
+		merged.Pre = o.Pre
+		conflict = conflict || !sameRaw(o.Pre, b.eff.Pre)
+	}
+	b.eff = &merged
+	b.contrib = append(b.contrib, o)
+	b.conflict = b.conflict || conflict
+}
+
+func sameRaw(a, b []json.RawMessage) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if string(a[i]) != string(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Conflicts returns the visible blocks where concurrent edits collided and
+// one side's change is not in the document.
+func (st *State) Conflicts() []string {
+	var out []string
+	for id := range st.visible() {
+		if st.blocks[id].conflict {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // visible returns the blocks reachable from the root, with their ancestors
 // (nearest first).
 func (st *State) visible() map[string][]string {
@@ -264,15 +353,15 @@ func (st *State) Render(like []byte) []byte {
 	var build func(id string) *value
 	build = func(id string) *value {
 		b := st.blocks[id]
-		own, err := parse(b.own.Own)
+		own, err := parse(b.eff.Own)
 		if err != nil {
 			return &value{kind: 'o'}
 		}
-		if b.own.ChildPos < 0 && len(b.children) == 0 {
+		if b.eff.ChildPos < 0 && len(b.children) == 0 {
 			return own
 		}
 		arr := &value{kind: 'a'}
-		for _, raw := range b.own.Pre {
+		for _, raw := range b.eff.Pre {
 			if v, err := parse(raw); err == nil {
 				arr.vals = append(arr.vals, v)
 			}
@@ -280,12 +369,12 @@ func (st *State) Render(like []byte) []byte {
 		for _, c := range b.children {
 			arr.vals = append(arr.vals, build(c))
 		}
-		for _, raw := range b.own.Post {
+		for _, raw := range b.eff.Post {
 			if v, err := parse(raw); err == nil {
 				arr.vals = append(arr.vals, v)
 			}
 		}
-		pos := b.own.ChildPos
+		pos := b.eff.ChildPos
 		if pos < 0 || pos > len(own.keys) {
 			pos = len(own.keys)
 		}
@@ -360,7 +449,7 @@ func (r *Replica) Ingest(docBytes []byte) (Batch, error) {
 			ChildPos: nb.childPos, Pre: pre, Post: post}
 		old := st.blocks[id]
 		_, wasVisible := vis[id]
-		if !wasVisible || old.own == nil || !samePut(&old.own.Op, &put) {
+		if !wasVisible || old.eff == nil || !samePut(old.eff, &put) {
 			emit(put)
 		}
 		if id == d.root && (!wasVisible || old.place == nil) {
