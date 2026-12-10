@@ -299,7 +299,14 @@ func (d *Device) Sync() (*Result, error) {
 			return nil, err
 		}
 	}
-	if headCommit == nil || headCommit.Tree != tree {
+	heads, err := d.remoteHeads()
+	if err != nil {
+		return nil, err
+	}
+	// A brand-new device with an empty worktree has nothing to say yet: it
+	// adopts what is there instead of committing "nothing".
+	adopt := headCommit == nil && len(files) == 0 && len(heads) > 0
+	if !adopt && (headCommit == nil || headCommit.Tree != tree) {
 		c := &Commit{Tree: tree, Device: d.ID, Gen: 1, Time: d.Now()}
 		if headCommit != nil {
 			c.Parents = []Hash{d.head}
@@ -318,11 +325,10 @@ func (d *Device) Sync() (*Result, error) {
 	localFiles := files
 
 	// 2. Fetch every other device's latest head.
-	heads, err := d.remoteHeads()
-	if err != nil {
-		return nil, err
+	candidates := map[Hash]bool{}
+	if d.head != "" {
+		candidates[d.head] = true
 	}
-	candidates := map[Hash]bool{d.head: true}
 	for dev, h := range heads {
 		if dev == d.ID {
 			continue
@@ -354,6 +360,9 @@ func (d *Device) Sync() (*Result, error) {
 			frontier = append(frontier, h)
 		}
 	}
+	if len(frontier) == 0 {
+		return res, nil
+	}
 	sort.Slice(frontier, func(i, j int) bool { return frontier[i] < frontier[j] })
 	cur := frontier[0]
 	for _, h := range frontier[1:] {
@@ -377,7 +386,7 @@ func (d *Device) Sync() (*Result, error) {
 
 	// 5. Publish: objects first, the head pointer last, so a reader never
 	// sees a head whose objects are missing.
-	if heads[d.ID] != d.head {
+	if d.head != "" && heads[d.ID] != d.head {
 		if err := d.push(d.head); err != nil {
 			return nil, err
 		}
