@@ -60,6 +60,9 @@ operations.
 - [x] a document moved on one device and edited on another: the edit follows the move
 - [x] databases (attribute views) and other JSON: keyed three-way merge by row, cell, column, view
 - [ ] op-set compaction once all devices have seen a prefix
-- [ ] content-defined chunking, packs, Merkle-descending diff and transfer
-- [ ] encryption
+- [x] change-proportional commit, merge, apply and transfer (tree differences; a parent the other side has bounds what is sent)
+- [x] a document's first operation batch is the document itself (no second copy)
+- [x] client-side encryption of the remote (`store.Sealed`)
+- [ ] content-defined chunking and packs (large files are one object; many small objects are many requests)
+- [ ] S3 / WebDAV backends
 - [ ] history pruning / GC
