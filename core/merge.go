@@ -85,6 +85,11 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 
 	out := Files{}
 	var losers []Loser
+	type rescue struct {
+		path            string
+		editor, remover side
+	}
+	var rescued []rescue
 	for _, p := range sorted {
 		b, f, s := base[p], first.files[p], second.files[p]
 		var res Hash
@@ -97,8 +102,10 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 			res = f
 		case f == "": // first deleted, second edited: the edit survives
 			res = s
+			rescued = append(rescued, rescue{p, second, first})
 		case s == "":
 			res = f
+			rescued = append(rescued, rescue{p, first, second})
 		default:
 			merged, lossy, ok, err := o.mergeDoc(mergers.Docs[path.Ext(p)], first.files, second.files, f, s)
 			if err != nil {
@@ -121,6 +128,65 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 		}
 		if res != "" {
 			out[p] = res
+		}
+	}
+	// A document that one side "deleted" while the other edited it may
+	// really have been moved: the same document ID then shows up at a path
+	// only the deleting side has. Follow the move and merge the edit in
+	// there, instead of leaving the document at both paths.
+	for _, r := range rescued {
+		m := mergers.Docs[path.Ext(r.path)]
+		if m == nil {
+			continue
+		}
+		edited, err := o.Get(r.editor.files[r.path])
+		if err != nil {
+			return nil, nil, err
+		}
+		id := m.DocID(edited)
+		if id == "" {
+			continue
+		}
+		var dest string
+		for q, h := range r.remover.files {
+			if _, inBase := base[q]; inBase || path.Ext(q) != path.Ext(r.path) || out[q] != h {
+				continue
+			}
+			if _, has := r.editor.files[q]; has {
+				continue
+			}
+			data, err := o.Get(h)
+			if err != nil {
+				return nil, nil, err
+			}
+			if m.DocID(data) == id && (dest == "" || q < dest) {
+				dest = q
+			}
+		}
+		if dest == "" {
+			continue
+		}
+		fFiles, sFiles, fh, sh := r.remover.files, r.editor.files, r.remover.files[dest], r.editor.files[r.path]
+		if r.editor.commit == first.commit {
+			fFiles, sFiles, fh, sh = sFiles, fFiles, sh, fh
+		}
+		merged, lossy, ok, err := o.mergeDoc(m, fFiles, sFiles, fh, sh)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			merged, lossy, ok, err = o.mergeContent(mergers.Content[path.Ext(r.path)], base[r.path], fh, sh)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		if !ok {
+			continue // cannot merge: keep both files rather than drop the edit
+		}
+		out[dest] = merged
+		delete(out, r.path)
+		if lossy {
+			losers = append(losers, Loser{Path: dest, Hash: sh, From: second.commit})
 		}
 	}
 	return out, losers, nil

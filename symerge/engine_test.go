@@ -179,3 +179,44 @@ func TestEngineNoLosersForDisjointBlockEdits(t *testing.T) {
 		t.Fatalf("%d versions set aside", losers)
 	}
 }
+
+// One device moves a document to another folder while another edits it. The
+// edit follows the document to its new place; no copy stays behind.
+func TestEngineMoveAndEditDocument(t *testing.T) {
+	for _, moverFirst := range []bool{true, false} {
+		f := newFleet(t, 2)
+		f.wts[0].Files["box1/doc.sy"] = mk("a:one", "b:two")
+		f.wts[0].Files["box1/other.sy"] = []byte(`{"ID":"zz","Properties":{"id":"zz"}}`)
+		f.settle()
+		mover, editor := 0, 1
+		if !moverFirst {
+			mover, editor = 1, 0
+		}
+		f.wts[mover].Files["box2/doc.sy"] = f.wts[mover].Files["box1/doc.sy"]
+		delete(f.wts[mover].Files, "box1/doc.sy")
+		f.wts[editor].Files["box1/doc.sy"] = mk("a:one", "b:TWO", "c:three")
+		f.sync(0)
+		f.sync(1)
+		f.settle()
+		for i := range f.devs {
+			if _, stale := f.wts[i].Files["box1/doc.sy"]; stale {
+				t.Fatalf("moverFirst=%v dev%d: document still at its old path: %v", moverFirst, i, keys(f.wts[i].Files))
+			}
+			if got, want := string(f.wts[i].Files["box2/doc.sy"]), string(mk("a:one", "b:TWO", "c:three")); got != want {
+				t.Fatalf("moverFirst=%v dev%d: moved document is %s", moverFirst, i, got)
+			}
+			if len(f.wts[i].Files) != 2 {
+				t.Fatalf("dev%d files: %v", i, keys(f.wts[i].Files))
+			}
+		}
+	}
+}
+
+func keys(m map[string][]byte) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
