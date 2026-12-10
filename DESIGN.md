@@ -53,7 +53,8 @@ operations.
 - [x] `.sy` block-level three-way merge (JSON node tree keyed by block ID)
 - [x] directory worktree: stat cache, guarded apply, crash recovery
 - [x] block CRDT for `.sy`, integrated in sync through sidecar batches
-- [ ] live relay: push batches between online devices in seconds
+- [x] live sync: relay announces news, devices sync within a fraction of a second
+- [ ] carry the op batches on the relay itself, for delivery before upload
 - [ ] text CRDT inside a block (today: last writer wins per block, loser kept)
 - [ ] same document moved on one side and edited on the other (path vs ID)
 - [ ] attribute view (database) row/cell merge
