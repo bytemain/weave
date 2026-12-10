@@ -65,7 +65,11 @@ func mutate(t *testing.T, rng *rand.Rand, data []byte, tag string) (out []byte, 
 		case 0: // edit an attribute
 			props := node.get("Properties")
 			raw, _ := marshalNoEscape(fmt.Sprintf("%s-%d", tag, n))
-			edited := node.with("Properties", props.with("custom-"+tag, &value{kind: 'r', raw: raw}))
+			key := "custom-" + tag
+			if rng.Intn(3) == 0 {
+				key = "custom-shared" // both sides may set this one: a real collision
+			}
+			edited := node.with("Properties", props.with(key, &value{kind: 'r', raw: raw}))
 			*node = *edited
 			kept[blockID(node)] = true
 		case 1: // delete
