@@ -367,7 +367,11 @@ func (m *merger) mergeObject(base, first, second *value, depth int) *value {
 		out.vals = append(out.vals, v)
 	}
 	done := map[string]bool{}
-	for _, k := range append(append([]string{}, first.keys...), second.keys...) {
+	var baseKeys []string
+	if base != nil && base.kind == 'o' {
+		baseKeys = base.keys
+	}
+	for _, k := range mergeOrder(baseKeys, first.keys, second.keys, true, true) {
 		if done[k] {
 			continue
 		}
@@ -488,47 +492,199 @@ func (m *merger) sequence(id string, members []string) ([]string, bool) {
 }
 
 // mergeOrder merges two orderings of (mostly) the same keys. The lists hold
-// only keys that survive the merge. first's order is the skeleton, unless
-// first left the order of what base had untouched, in which case second's
-// order is the only new information. Keys the skeleton lacks are inserted
-// after the key they followed on their own side.
+// only keys that survive the merge.
+//
+// The keys neither side moved keep their base order and form the backbone.
+// Every other key (new on a side, or moved by it) is placed after the
+// backbone key it follows on the side that put it there. A key both sides
+// moved goes where first put it. Where both sides put keys after the same
+// backbone key, each side's keys stay together in their own order and the
+// group whose first key is smaller goes first, so that the result does not
+// depend on which side is called first.
 func mergeOrder(bl, fl, sl []string, hasFirst, hasSecond bool) []string {
-	set := func(l []string) map[string]bool {
-		m := map[string]bool{}
+	if !hasFirst {
+		return append([]string{}, sl...)
+	}
+	if !hasSecond {
+		return append([]string{}, fl...)
+	}
+	basePos := make(map[string]int, len(bl))
+	for i, k := range bl {
+		basePos[k] = i
+	}
+	fs, ss := stableKeys(fl, basePos), stableKeys(sl, basePos)
+	backbone := map[string]bool{}
+	for k := range fs {
+		if ss[k] {
+			backbone[k] = true
+		}
+	}
+	inFirst := make(map[string]bool, len(fl))
+	for _, k := range fl {
+		inFirst[k] = true
+	}
+	inSecond := make(map[string]bool, len(sl))
+	for _, k := range sl {
+		inSecond[k] = true
+	}
+	anchorsOf := func(l []string) map[string]string {
+		m := make(map[string]string, len(l))
+		anchor := ""
 		for _, k := range l {
-			m[k] = true
+			if backbone[k] {
+				anchor = k
+			} else {
+				m[k] = anchor
+			}
 		}
 		return m
 	}
-	skeleton, other := fl, sl
-	if !hasFirst || (hasSecond && equalOrder(restrict(fl, set(bl)), restrict(bl, set(fl)))) {
-		skeleton, other = sl, fl
+	fa, sa := anchorsOf(fl), anchorsOf(sl)
+	// Who places a key that is not on the backbone: its only holder; else
+	// the side that moved it; when both moved it to the same place, both
+	// ("agreed"); when to different places, the side that put it further
+	// forward.
+	const (
+		byFirst = iota
+		bySecond
+		agreed
+	)
+	placer := func(k string) int {
+		switch {
+		case !inSecond[k]:
+			return byFirst
+		case !inFirst[k]:
+			return bySecond
+		case !fs[k] && ss[k]:
+			return byFirst
+		case fs[k] && !ss[k]:
+			return bySecond
+		case fa[k] == sa[k]:
+			return agreed
+		case fa[k] < sa[k]:
+			return byFirst
+		}
+		return bySecond
 	}
-	res := append([]string{}, skeleton...)
-	have := set(res)
-	anchor := -1 // index in res after which the next missing key goes
-	for _, k := range other {
-		if have[k] {
-			for i, r := range res {
-				if r == k {
-					anchor = i
-					break
+	// What goes after one backbone key: the agreed keys, and around them
+	// each side's own keys, filed under the agreed key they follow.
+	type gap struct {
+		agreedF, agreedS []string
+		f, s             map[string][]string
+	}
+	gaps := map[string]*gap{}
+	at := func(anchor string) *gap {
+		g := gaps[anchor]
+		if g == nil {
+			g = &gap{f: map[string][]string{}, s: map[string][]string{}}
+			gaps[anchor] = g
+		}
+		return g
+	}
+	file := func(l []string, anchors map[string]string, mine int, first bool) {
+		sub, last := "", ""
+		for _, k := range l {
+			if backbone[k] {
+				sub, last = "", k
+				continue
+			}
+			if anchors[k] != last {
+				continue
+			}
+			g := at(last)
+			switch placer(k) {
+			case agreed:
+				sub = k
+				if first {
+					g.agreedF = append(g.agreedF, k)
+				} else {
+					g.agreedS = append(g.agreedS, k)
+				}
+			case mine:
+				if first {
+					g.f[sub] = append(g.f[sub], k)
+				} else {
+					g.s[sub] = append(g.s[sub], k)
 				}
 			}
-			continue
 		}
-		res = append(res[:anchor+1], append([]string{k}, res[anchor+1:]...)...)
-		have[k] = true
-		anchor++
+	}
+	file(fl, fa, byFirst, true)
+	file(sl, sa, bySecond, false)
+	res := make([]string, 0, len(fl)+len(sl))
+	emit := func(anchor string) {
+		g := gaps[anchor]
+		if g == nil {
+			return
+		}
+		sub := func(k string) {
+			f, s := g.f[k], g.s[k]
+			if len(f) > 0 && len(s) > 0 && s[0] < f[0] {
+				f, s = s, f
+			}
+			res = append(res, f...)
+			res = append(res, s...)
+		}
+		// The agreed keys keep their order if the sides have them in the
+		// same order, and go by ID otherwise.
+		order := g.agreedF
+		if !equalOrder(g.agreedF, g.agreedS) {
+			order = append([]string{}, g.agreedF...)
+			sort.Strings(order)
+		}
+		sub("")
+		for _, k := range order {
+			res = append(res, k)
+			sub(k)
+		}
+	}
+	emit("")
+	for _, k := range fl {
+		if backbone[k] {
+			res = append(res, k)
+			emit(k)
+		}
 	}
 	return res
 }
 
-func restrict(seq []string, set map[string]bool) []string {
-	var out []string
+// stableKeys returns the keys of seq that base also has and that seq did
+// not move: a longest run of them still in base order.
+func stableKeys(seq []string, basePos map[string]int) map[string]bool {
+	var keys []string
 	for _, k := range seq {
-		if set[k] {
-			out = append(out, k)
+		if _, ok := basePos[k]; ok {
+			keys = append(keys, k)
+		}
+	}
+	// Longest increasing subsequence by base position, O(n log n).
+	tails := []int{}               // index into keys of the last element of a run of each length
+	prev := make([]int, len(keys)) // predecessor in the run
+	for i, k := range keys {
+		p := basePos[k]
+		lo, hi := 0, len(tails)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if basePos[keys[tails[mid]]] < p {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		prev[i] = -1
+		if lo > 0 {
+			prev[i] = tails[lo-1]
+		}
+		if lo == len(tails) {
+			tails = append(tails, i)
+		} else {
+			tails[lo] = i
+		}
+	}
+	out := map[string]bool{}
+	if len(tails) > 0 {
+		for i := tails[len(tails)-1]; i >= 0; i = prev[i] {
+			out[keys[i]] = true
 		}
 	}
 	return out
