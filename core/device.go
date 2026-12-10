@@ -114,6 +114,23 @@ func (d *Device) recordDocs(files Files) error {
 		}
 	}
 	sort.Strings(changed)
+	// Index the batch files by document once, not once per changed document.
+	byDoc := map[string]map[string]Hash{}
+	if len(changed) > 0 {
+		prefix := SidecarDir + "ops/"
+		for p, h := range files {
+			if !strings.HasPrefix(p, prefix) {
+				continue
+			}
+			if i := strings.IndexByte(p[len(prefix):], '/'); i > 0 {
+				id := p[len(prefix) : len(prefix)+i]
+				if byDoc[id] == nil {
+					byDoc[id] = map[string]Hash{}
+				}
+				byDoc[id][p[len(prefix)+i+1:]] = h
+			}
+		}
+	}
 	for _, p := range changed {
 		m := d.Mergers.Docs[path.Ext(p)]
 		data, err := d.Local.Get(files[p])
@@ -124,9 +141,11 @@ func (d *Device) recordDocs(files Files) error {
 		if id == "" {
 			continue
 		}
-		batches, err := d.Local.batches(files, id)
-		if err != nil {
-			return err
+		batches := map[string][]byte{}
+		for name, h := range byDoc[id] {
+			if batches[name], err = d.Local.Get(h); err != nil {
+				return err
+			}
 		}
 		name, batch, ok := m.Record(d.ID, batches, data)
 		if !ok || name == "" {

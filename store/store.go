@@ -85,7 +85,13 @@ func (s *Mem) Delete(key string) error {
 // Dir stores each key as a file under a root directory. Writes go to a
 // temporary file first and are renamed into place, so a crash never leaves a
 // partially written object under its final name.
-type Dir struct{ Root string }
+type Dir struct {
+	Root string
+	// Durable makes every Put wait for the disk. Leave it off for stores
+	// of hash-named objects: a write lost in a power cut is detected on
+	// read (the hash does not match) and fetched or produced again.
+	Durable bool
+}
 
 func NewDir(root string) *Dir { return &Dir{Root: root} }
 
@@ -109,8 +115,8 @@ func (s *Dir) Put(key string, data []byte) error {
 		return err
 	}
 	tmp := f.Name()
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
+	if _, err = f.Write(data); err == nil && (s.Durable || !strings.HasPrefix(key, "o/")) {
+		err = f.Sync() // pointers and local state are always written durably
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
