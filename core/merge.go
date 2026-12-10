@@ -34,7 +34,14 @@ type DocMerger interface {
 // to the worktree.
 const SidecarDir = ".weave/"
 
-func opsDir(docID string) string { return SidecarDir + "ops/" + docID + "/" }
+// Batches of one document live in a shard directory, named
+// "<docID>~<batch>": a few hundred directories in all, however many
+// documents there are.
+func opsShard(docID string) string { return SidecarDir + "ops/" + string(HashOf([]byte(docID))[:2]) }
+
+func opsPath(docID, name string) string { return opsShard(docID) + "/" + docID + "~" + name }
+
+func validDocID(id string) bool { return id != "" && !strings.ContainsAny(id, "/~") }
 
 // Mergers says how to merge file types, by extension (".sy"). Docs are
 // tried first; Content is the three-way fallback.
@@ -46,10 +53,10 @@ type Mergers struct {
 type side struct {
 	commit Hash
 	time   int64
-	files  Files
+	tree   Hash
 }
 
-// before reports whether s wins ties against t. The rule depends only on the
+// wins reports whether s wins ties against t. The rule depends only on the
 // two commits, so both devices pick the same winner.
 func (s side) wins(t side) bool {
 	if s.time != t.time {
@@ -58,76 +65,95 @@ func (s side) wins(t side) bool {
 	return s.commit > t.commit
 }
 
-// mergeFiles merges two file sets against their base. It never drops data
-// silently: when both sides changed a file and no merger applies, the
-// winning side's version is kept and the other is reported as a Loser. An
-// edit always beats a deletion.
-func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Loser, error) {
+// mergeTrees merges two trees against their base and returns the merged
+// tree. It looks only at paths that differ from the base on either side. It
+// never drops data silently: when both sides changed a file and no merger
+// applies, the winning side's version is kept and the other is reported as
+// a Loser. An edit always beats a deletion.
+func (o Objects) mergeTrees(base Hash, x, y side, mergers Mergers) (Hash, []Loser, error) {
 	first, second := x, y
 	if y.wins(x) {
 		first, second = y, x
 	}
-	paths := map[string]bool{}
-	for p := range base {
-		paths[p] = true
+	df, err := o.Diff(base, first.tree)
+	if err != nil {
+		return "", nil, err
 	}
-	for p := range first.files {
-		paths[p] = true
+	ds, err := o.Diff(base, second.tree)
+	if err != nil {
+		return "", nil, err
 	}
-	for p := range second.files {
-		paths[p] = true
+	paths := make([]string, 0, len(df)+len(ds))
+	for p := range df {
+		paths = append(paths, p)
 	}
-	sorted := make([]string, 0, len(paths))
-	for p := range paths {
-		sorted = append(sorted, p)
+	for p := range ds {
+		if _, dup := df[p]; !dup {
+			paths = append(paths, p)
+		}
 	}
-	sort.Strings(sorted)
+	sort.Strings(paths)
+	// versions of p: in the base, on first, on second.
+	at := func(p string) (b, f, s Hash) {
+		cf, inF := df[p]
+		cs, inS := ds[p]
+		switch {
+		case inF && inS:
+			return cf.From, cf.To, cs.To
+		case inF:
+			return cf.From, cf.To, cf.From
+		default:
+			return cs.From, cs.From, cs.To
+		}
+	}
 
-	out := Files{}
+	set := map[string]Hash{} // changes to apply on top of first's tree
+	result := func(p string) Hash {
+		if h, ok := set[p]; ok {
+			return h
+		}
+		_, f, _ := at(p)
+		return f
+	}
 	var losers []Loser
 	type rescue struct {
-		path            string
-		editor, remover side
+		path                    string
+		editor, remover         side
+		editorDiff, removerDiff map[string]Change
 	}
 	var rescued []rescue
-	for _, p := range sorted {
-		b, f, s := base[p], first.files[p], second.files[p]
-		var res Hash
+	for _, p := range paths {
+		b, f, s := at(p)
+		res := f
 		switch {
-		case f == s:
-			res = f
+		case f == s, s == b:
 		case f == b:
 			res = s
-		case s == b:
-			res = f
 		case f == "": // first deleted, second edited: the edit survives
 			res = s
-			rescued = append(rescued, rescue{p, second, first})
+			rescued = append(rescued, rescue{p, second, first, ds, df})
 		case s == "":
-			res = f
-			rescued = append(rescued, rescue{p, first, second})
+			rescued = append(rescued, rescue{p, first, second, df, ds})
 		default:
-			merged, lossy, ok, err := o.mergeDoc(mergers.Docs[path.Ext(p)], first.files, second.files, f, s)
+			merged, lossy, ok, err := o.mergeDoc(mergers.Docs[path.Ext(p)], first.tree, second.tree, f, s)
 			if err != nil {
-				return nil, nil, err
+				return "", nil, err
 			}
 			if !ok {
 				merged, lossy, ok, err = o.mergeContent(mergers.Content[path.Ext(p)], b, f, s)
 				if err != nil {
-					return nil, nil, err
+					return "", nil, err
 				}
 			}
 			if ok {
 				res = merged
-			} else {
-				res = f
 			}
 			if !ok || lossy {
 				losers = append(losers, Loser{Path: p, Hash: s, From: second.commit})
 			}
 		}
-		if res != "" {
-			out[p] = res
+		if res != f {
+			set[p] = res
 		}
 	}
 	// A document that one side "deleted" while the other edited it may
@@ -139,25 +165,27 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 		if m == nil {
 			continue
 		}
-		edited, err := o.Get(r.editor.files[r.path])
+		edited, err := o.Get(r.editorDiff[r.path].To)
 		if err != nil {
-			return nil, nil, err
+			return "", nil, err
 		}
 		id := m.DocID(edited)
-		if id == "" {
+		if !validDocID(id) {
 			continue
 		}
 		var dest string
-		for q, h := range r.remover.files {
-			if _, inBase := base[q]; inBase || path.Ext(q) != path.Ext(r.path) || out[q] != h {
+		for q, c := range r.removerDiff {
+			// q is new on the removing side, untouched by the editor, and
+			// still that side's version in the result.
+			if c.From != "" || c.To == "" || path.Ext(q) != path.Ext(r.path) || result(q) != c.To {
 				continue
 			}
-			if _, has := r.editor.files[q]; has {
+			if _, touched := r.editorDiff[q]; touched {
 				continue
 			}
-			data, err := o.Get(h)
+			data, err := o.Get(c.To)
 			if err != nil {
-				return nil, nil, err
+				return "", nil, err
 			}
 			if m.DocID(data) == id && (dest == "" || q < dest) {
 				dest = q
@@ -166,49 +194,56 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 		if dest == "" {
 			continue
 		}
-		fFiles, sFiles, fh, sh := r.remover.files, r.editor.files, r.remover.files[dest], r.editor.files[r.path]
+		// first's version, second's version of the one document.
+		fh, sh := r.removerDiff[dest].To, r.editorDiff[r.path].To
 		if r.editor.commit == first.commit {
-			fFiles, sFiles, fh, sh = sFiles, fFiles, sh, fh
+			fh, sh = sh, fh
 		}
-		merged, lossy, ok, err := o.mergeDoc(m, fFiles, sFiles, fh, sh)
+		base := r.editorDiff[r.path].From
+		merged, lossy, ok, err := o.mergeDoc(m, first.tree, second.tree, fh, sh)
 		if err != nil {
-			return nil, nil, err
+			return "", nil, err
 		}
 		if !ok {
-			merged, lossy, ok, err = o.mergeContent(mergers.Content[path.Ext(r.path)], base[r.path], fh, sh)
+			merged, lossy, ok, err = o.mergeContent(mergers.Content[path.Ext(r.path)], base, fh, sh)
 			if err != nil {
-				return nil, nil, err
+				return "", nil, err
 			}
 		}
 		if !ok {
 			continue // cannot merge: keep both files rather than drop the edit
 		}
-		out[dest] = merged
-		delete(out, r.path)
+		set[dest] = merged
+		set[r.path] = ""
 		if lossy {
 			losers = append(losers, Loser{Path: dest, Hash: sh, From: second.commit})
 		}
 	}
-	return out, losers, nil
+	tree, err := o.Patch(first.tree, set)
+	return tree, losers, err
 }
 
-// batches reads a document's operation batches out of a file set.
-func (o Objects) batches(files Files, docID string) (map[string][]byte, error) {
-	dir := opsDir(docID)
+// batches reads a document's operation batches out of a tree.
+func (o Objects) batches(tree Hash, docID string) (map[string][]byte, error) {
 	out := map[string][]byte{}
-	for p, h := range files {
-		if strings.HasPrefix(p, dir) {
-			data, err := o.Get(h)
+	es, err := o.Lookup(tree, opsShard(docID))
+	if err != nil {
+		return nil, err
+	}
+	prefix := docID + "~"
+	for name, e := range es {
+		if !e.Dir && strings.HasPrefix(name, prefix) {
+			data, err := o.Get(e.Hash)
 			if err != nil {
 				return nil, err
 			}
-			out[p[len(dir):]] = data
+			out[name[len(prefix):]] = data
 		}
 	}
 	return out, nil
 }
 
-func (o Objects) mergeDoc(m DocMerger, first, second Files, f, s Hash) (Hash, bool, bool, error) {
+func (o Objects) mergeDoc(m DocMerger, first, second Hash, f, s Hash) (Hash, bool, bool, error) {
 	if m == nil {
 		return "", false, false, nil
 	}
@@ -221,7 +256,7 @@ func (o Objects) mergeDoc(m DocMerger, first, second Files, f, s Hash) (Hash, bo
 		return "", false, false, err
 	}
 	id := m.DocID(fd)
-	if id == "" || id != m.DocID(sd) {
+	if !validDocID(id) || id != m.DocID(sd) {
 		return "", false, false, nil
 	}
 	fb, err := o.batches(first, id)
@@ -267,42 +302,43 @@ func (o Objects) mergeContent(m ContentMerger, b, f, s Hash) (Hash, bool, bool, 
 	return h, lossy, true, err
 }
 
-// baseFiles returns the file set two commits should be merged against. With
-// several merge bases (a criss-cross history) the bases are merged with each
-// other first, recursively, as git's recursive strategy does.
-func (o Objects) baseFiles(a, b Hash, mergers Mergers) (Files, error) {
+// baseTree returns the tree two commits should be merged against ("" when
+// they share no history). With several merge bases (a criss-cross history)
+// the bases are merged with each other first, recursively, as git's
+// recursive strategy does.
+func (o Objects) baseTree(a, b Hash, mergers Mergers) (Hash, error) {
 	bases, err := o.MergeBases(a, b)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if len(bases) == 0 {
-		return Files{}, nil
+		return "", nil
 	}
 	cur, err := o.sideOf(bases[0])
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	for _, next := range bases[1:] {
 		ns, err := o.sideOf(next)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		inner, err := o.baseFiles(cur.commit, next, mergers)
+		inner, err := o.baseTree(cur.commit, next, mergers)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		files, _, err := o.mergeFiles(inner, cur, ns, mergers)
+		tree, _, err := o.mergeTrees(inner, cur, ns, mergers)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		// The virtual base keeps the identity of the larger real base for
 		// tie-breaking and further base lookups.
 		if ns.wins(cur) {
 			cur = ns
 		}
-		cur.files = files
+		cur.tree = tree
 	}
-	return cur.files, nil
+	return cur.tree, nil
 }
 
 func (o Objects) sideOf(h Hash) (side, error) {
@@ -310,8 +346,7 @@ func (o Objects) sideOf(h Hash) (side, error) {
 	if err != nil {
 		return side{}, err
 	}
-	files, err := o.Files(c.Tree)
-	return side{commit: h, time: c.Time, files: files}, err
+	return side{commit: h, time: c.Time, tree: c.Tree}, nil
 }
 
 // Merge creates the merge commit of a and b and returns its hash. The commit
@@ -326,20 +361,22 @@ func (o Objects) Merge(a, b Hash, mergers Mergers) (Hash, error) {
 	if err != nil {
 		return "", err
 	}
-	base, err := o.baseFiles(a, b, mergers)
+	base, err := o.baseTree(a, b, mergers)
 	if err != nil {
 		return "", err
 	}
-	files, losers, err := o.mergeFiles(base, x, y, mergers)
+	tree, losers, err := o.mergeTrees(base, x, y, mergers)
 	if err != nil {
 		return "", err
 	}
-	tree, err := o.PutFiles(files, nil)
+	ca, err := o.GetCommit(a)
 	if err != nil {
 		return "", err
 	}
-	ca, _ := o.GetCommit(a)
-	cb, _ := o.GetCommit(b)
+	cb, err := o.GetCommit(b)
+	if err != nil {
+		return "", err
+	}
 	m := &Commit{Tree: tree, Parents: []Hash{a, b}, Losers: losers}
 	m.Gen = max(ca.Gen, cb.Gen) + 1
 	m.Time = max(ca.Time, cb.Time)

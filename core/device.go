@@ -40,10 +40,11 @@ type indexEntry struct {
 const (
 	localIndexKey   = "local/index"
 	localPendingKey = "local/pending"
+	localTrackedKey = "local/tracked"
 )
 
 // scan hashes the worktree, reading only files whose stat changed since the
-// last scan.
+// last scan. It returns the visible files (no engine files).
 func (d *Device) scan() (Files, map[string]Stat, error) {
 	stats, err := d.WT.List()
 	if err != nil {
@@ -56,7 +57,11 @@ func (d *Device) scan() (Files, map[string]Stat, error) {
 	now := d.Now() * int64(time.Millisecond)
 	files := Files{}
 	index := map[string]indexEntry{}
+	dirty := len(old) != len(stats)
 	for p, st := range stats {
+		if strings.HasPrefix(p, SidecarDir) {
+			continue
+		}
 		e, ok := old[p]
 		// A file modified within the clock's resolution of now could change
 		// again without its stat changing: never trust the cache for it.
@@ -69,17 +74,16 @@ func (d *Device) scan() (Files, map[string]Stat, error) {
 			if err != nil {
 				return nil, nil, err
 			}
+			if !ok || e.Stat != st || e.Hash != h {
+				dirty = true
+			}
 			e = indexEntry{Stat: st, Hash: h}
-		} else if ok, err := d.Local.Has(e.Hash); err != nil {
-			return nil, nil, err
-		} else if !ok {
-			return nil, nil, fmt.Errorf("core: index names missing object %s for %s", e.Hash, p)
 		}
 		files[p] = e.Hash
 		index[p] = e
 	}
-	if err := d.recordDocs(files); err != nil {
-		return nil, nil, err
+	if !dirty {
+		return files, stats, nil
 	}
 	data, err := json.Marshal(index)
 	if err != nil {
@@ -88,62 +92,75 @@ func (d *Device) scan() (Files, map[string]Stat, error) {
 	return files, stats, d.Local.S.Put(localIndexKey, data)
 }
 
-// recordDocs carries the sidecar files of the current head into files and
-// records, for every document that changed since the head, the operations
-// that describe the change.
-func (d *Device) recordDocs(files Files) error {
-	headFiles := Files{}
-	if d.head != "" {
-		c, err := d.Local.GetCommit(d.head)
-		if err != nil {
-			return err
-		}
-		if headFiles, err = d.Local.Files(c.Tree); err != nil {
-			return err
-		}
+// tracked is the flat list of the head's visible files, kept beside the
+// head so that finding local edits is a comparison in memory.
+type tracked struct {
+	Head  Hash  `json:"head"`
+	Files Files `json:"files"`
+}
+
+func (d *Device) loadTracked() (Files, error) {
+	if d.head == "" {
+		return Files{}, nil
 	}
-	for p, h := range headFiles {
-		if strings.HasPrefix(p, SidecarDir) {
+	if d.tracked != nil && d.tracked.Head == d.head {
+		return d.tracked.Files, nil
+	}
+	var t tracked
+	if data, err := d.Local.S.Get(localTrackedKey); err == nil && json.Unmarshal(data, &t) == nil && t.Head == d.head {
+		d.tracked = &t
+		return t.Files, nil
+	}
+	// Missing or stale (a crash between two writes): rebuild from the tree.
+	c, err := d.Local.GetCommit(d.head)
+	if err != nil {
+		return nil, err
+	}
+	all, err := d.Local.Files(c.Tree)
+	if err != nil {
+		return nil, err
+	}
+	files := Files{}
+	for p, h := range all {
+		if !strings.HasPrefix(p, SidecarDir) {
 			files[p] = h
 		}
 	}
+	return files, d.saveTracked(files)
+}
+
+func (d *Device) saveTracked(files Files) error {
+	d.tracked = &tracked{Head: d.head, Files: files}
+	data, err := json.Marshal(d.tracked)
+	if err != nil {
+		return err
+	}
+	return d.Local.S.Put(localTrackedKey, data)
+}
+
+// recordDocs adds to set, for every changed document, the batch of
+// operations that describes the change.
+func (d *Device) recordDocs(headTree Hash, set map[string]Hash) error {
 	var changed []string
-	for p, h := range files {
-		if d.Mergers.Docs[path.Ext(p)] != nil && !strings.HasPrefix(p, SidecarDir) && headFiles[p] != h {
+	for p, h := range set {
+		if h != "" && d.Mergers.Docs[path.Ext(p)] != nil {
 			changed = append(changed, p)
 		}
 	}
 	sort.Strings(changed)
-	// Index the batch files by document once, not once per changed document.
-	byDoc := map[string]map[string]Hash{}
-	if len(changed) > 0 {
-		prefix := SidecarDir + "ops/"
-		for p, h := range files {
-			if !strings.HasPrefix(p, prefix) {
-				continue
-			}
-			if i := strings.IndexByte(p[len(prefix):], '/'); i > 0 {
-				id := p[len(prefix) : len(prefix)+i]
-				if byDoc[id] == nil {
-					byDoc[id] = map[string]Hash{}
-				}
-				byDoc[id][p[len(prefix)+i+1:]] = h
-			}
-		}
-	}
 	for _, p := range changed {
 		m := d.Mergers.Docs[path.Ext(p)]
-		data, err := d.Local.Get(files[p])
+		data, err := d.Local.Get(set[p])
 		if err != nil {
 			return err
 		}
 		id := m.DocID(data)
-		if id == "" {
+		if !validDocID(id) {
 			continue
 		}
-		batches := map[string][]byte{}
-		for name, h := range byDoc[id] {
-			if batches[name], err = d.Local.Get(h); err != nil {
+		var batches map[string][]byte
+		if headTree != "" {
+			if batches, err = d.Local.batches(headTree, id); err != nil {
 				return err
 			}
 		}
@@ -151,7 +168,7 @@ func (d *Device) recordDocs(files Files) error {
 		if !ok || name == "" {
 			continue
 		}
-		if files[opsDir(id)+name], err = d.Local.PutBlob(batch); err != nil {
+		if set[opsPath(id, name)], err = d.Local.PutBlob(batch); err != nil {
 			return err
 		}
 	}
@@ -163,65 +180,93 @@ type pending struct {
 	To   Hash `json:"to"`
 }
 
-// apply moves the worktree from the tree of commit from to the tree of
-// commit to. The intent is recorded first, so a crash in the middle is
-// finished by recoverPending on the next start.
-func (d *Device) apply(localFiles Files, stats map[string]Stat, to Hash) (int, error) {
-	cc, err := d.Local.GetCommit(to)
-	if err != nil {
-		return 0, err
+func (d *Device) treeOf(commit Hash) (Hash, error) {
+	if commit == "" {
+		return "", nil
 	}
-	target, err := d.Local.Files(cc.Tree)
+	c, err := d.Local.GetCommit(commit)
+	if err != nil {
+		return "", err
+	}
+	return c.Tree, nil
+}
+
+// visibleDiff is the difference between two commits' trees, without engine
+// files.
+func (d *Device) visibleDiff(from, to Hash) (map[string]Change, error) {
+	ft, err := d.treeOf(from)
+	if err != nil {
+		return nil, err
+	}
+	tt, err := d.treeOf(to)
+	if err != nil {
+		return nil, err
+	}
+	diff, err := d.Local.Diff(ft, tt)
+	if err != nil {
+		return nil, err
+	}
+	for p := range diff {
+		if strings.HasPrefix(p, SidecarDir) {
+			delete(diff, p)
+		}
+	}
+	return diff, nil
+}
+
+// apply moves the worktree from the current head to commit to. The intent
+// is recorded first, so a crash in the middle is finished by recoverPending
+// on the next start.
+func (d *Device) apply(files Files, stats map[string]Stat, to Hash) (int, error) {
+	diff, err := d.visibleDiff(d.head, to)
 	if err != nil {
 		return 0, err
 	}
 	write := map[string][]byte{}
 	var remove []string
-	for p, h := range target {
-		if localFiles[p] != h && !strings.HasPrefix(p, SidecarDir) {
-			if write[p], err = d.Local.Get(h); err != nil {
-				return 0, err
-			}
-		}
-	}
-	for p := range localFiles {
-		if _, ok := target[p]; !ok && !strings.HasPrefix(p, SidecarDir) {
+	for p, c := range diff {
+		if c.To == "" {
 			remove = append(remove, p)
+			delete(files, p)
+			continue
 		}
+		if write[p], err = d.Local.Get(c.To); err != nil {
+			return 0, err
+		}
+		files[p] = c.To
 	}
 	sort.Strings(remove)
-	if len(write)+len(remove) == 0 {
-		return 0, d.setHead(to)
-	}
-	// Refuse to overwrite anything edited since the scan.
-	if stats != nil {
+	if len(diff) > 0 {
+		// Refuse to overwrite anything edited since the scan.
 		cur, err := d.WT.List()
 		if err != nil {
 			return 0, err
 		}
-		touched := append([]string{}, remove...)
-		for p := range write {
-			touched = append(touched, p)
-		}
-		for _, p := range touched {
+		for p := range diff {
 			was, existed := stats[p]
 			is, exists := cur[p]
 			if existed != exists || was != is {
 				return 0, ErrWorktreeChanged
 			}
 		}
-	}
-	pd, _ := json.Marshal(pending{From: d.head, To: to})
-	if err := d.Local.S.Put(localPendingKey, pd); err != nil {
-		return 0, err
-	}
-	if err := d.WT.Apply(write, remove); err != nil {
-		return 0, err
+		pd, _ := json.Marshal(pending{From: d.head, To: to})
+		if err := d.Local.S.Put(localPendingKey, pd); err != nil {
+			return 0, err
+		}
+		if err := d.WT.Apply(write, remove); err != nil {
+			return 0, err
+		}
 	}
 	if err := d.setHead(to); err != nil {
 		return 0, err
 	}
-	return len(write) + len(remove), d.Local.S.Delete(localPendingKey)
+	if err := d.saveTracked(files); err != nil {
+		return 0, err
+	}
+	if len(diff) == 0 {
+		return 0, nil
+	}
+	return len(diff), d.Local.S.Delete(localPendingKey)
 }
 
 // recoverPending finishes an apply that a crash interrupted. Files that are
@@ -238,21 +283,7 @@ func (d *Device) recoverPending() error {
 	if err := json.Unmarshal(data, &pd); err != nil {
 		return err
 	}
-	fromFiles := Files{}
-	if pd.From != "" {
-		c, err := d.Local.GetCommit(pd.From)
-		if err != nil {
-			return err
-		}
-		if fromFiles, err = d.Local.Files(c.Tree); err != nil {
-			return err
-		}
-	}
-	c, err := d.Local.GetCommit(pd.To)
-	if err != nil {
-		return err
-	}
-	toFiles, err := d.Local.Files(c.Tree)
+	diff, err := d.visibleDiff(pd.From, pd.To)
 	if err != nil {
 		return err
 	}
@@ -262,39 +293,26 @@ func (d *Device) recoverPending() error {
 	}
 	write := map[string][]byte{}
 	var remove []string
-	current := func(p string) (Hash, error) {
-		if _, ok := stats[p]; !ok {
-			return "", nil
+	for p, c := range diff {
+		var cur Hash
+		if _, ok := stats[p]; ok {
+			b, err := d.WT.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			cur = HashOf(b)
 		}
-		b, err := d.WT.ReadFile(p)
-		return HashOf(b), err
-	}
-	for p, h := range toFiles {
-		if strings.HasPrefix(p, SidecarDir) {
-			continue
-		}
-		cur, err := current(p)
-		if err != nil {
-			return err
-		}
-		if cur != h && (cur == "" || cur == fromFiles[p]) {
-			if write[p], err = d.Local.Get(h); err != nil {
+		switch {
+		case cur == c.To:
+		case c.To == "" && cur == c.From:
+			remove = append(remove, p)
+		case c.To != "" && (cur == "" || cur == c.From):
+			if write[p], err = d.Local.Get(c.To); err != nil {
 				return err
 			}
 		}
 	}
-	for p, h := range fromFiles {
-		if _, ok := toFiles[p]; ok || strings.HasPrefix(p, SidecarDir) {
-			continue
-		}
-		cur, err := current(p)
-		if err != nil {
-			return err
-		}
-		if cur == h {
-			remove = append(remove, p)
-		}
-	}
+	sort.Strings(remove)
 	if len(write)+len(remove) > 0 {
 		if err := d.WT.Apply(write, remove); err != nil {
 			return err
@@ -318,7 +336,8 @@ type Device struct {
 	// Now returns wall-clock milliseconds; tests replace it.
 	Now func() int64
 
-	head Hash
+	head    Hash
+	tracked *tracked
 }
 
 const localHeadKey = "local/head"
@@ -366,29 +385,46 @@ func (d *Device) Sync() (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	tree, err := d.Local.PutFiles(files, nil)
+	known, err := d.loadTracked()
 	if err != nil {
 		return nil, err
 	}
-	var headCommit *Commit
-	if d.head != "" {
-		if headCommit, err = d.Local.GetCommit(d.head); err != nil {
-			return nil, err
+	set := map[string]Hash{}
+	for p, h := range files {
+		if known[p] != h {
+			set[p] = h
+		}
+	}
+	for p := range known {
+		if _, ok := files[p]; !ok {
+			set[p] = ""
 		}
 	}
 	heads, err := d.remoteHeads()
 	if err != nil {
 		return nil, err
 	}
-	// A brand-new device with an empty worktree has nothing to say yet: it
-	// adopts what is there instead of committing "nothing".
-	adopt := headCommit == nil && len(files) == 0 && len(heads) > 0
-	if !adopt && (headCommit == nil || headCommit.Tree != tree) {
+	if len(set) > 0 {
+		headTree, err := d.treeOf(d.head)
+		if err != nil {
+			return nil, err
+		}
+		if err := d.recordDocs(headTree, set); err != nil {
+			return nil, err
+		}
+		tree, err := d.Local.Patch(headTree, set)
+		if err != nil {
+			return nil, err
+		}
 		c := &Commit{Tree: tree, Device: d.ID, Gen: 1, Time: d.Now()}
-		if headCommit != nil {
+		if d.head != "" {
+			hc, err := d.Local.GetCommit(d.head)
+			if err != nil {
+				return nil, err
+			}
 			c.Parents = []Hash{d.head}
-			c.Gen = headCommit.Gen + 1
-			c.Time = max(c.Time, headCommit.Time+1)
+			c.Gen = hc.Gen + 1
+			c.Time = max(c.Time, hc.Time+1)
 		}
 		h, err := d.Local.PutCommit(c)
 		if err != nil {
@@ -397,9 +433,11 @@ func (d *Device) Sync() (*Result, error) {
 		if err := d.setHead(h); err != nil {
 			return nil, err
 		}
+		if err := d.saveTracked(files); err != nil {
+			return nil, err
+		}
 		res.Committed = true
 	}
-	localFiles := files
 
 	// 2. Fetch every other device's latest head.
 	candidates := map[Hash]bool{}
@@ -438,7 +476,7 @@ func (d *Device) Sync() (*Result, error) {
 		}
 	}
 	if len(frontier) == 0 {
-		return res, nil
+		return res, nil // nothing here, nothing there
 	}
 	sort.Slice(frontier, func(i, j int) bool { return frontier[i] < frontier[j] })
 	cur := frontier[0]
@@ -456,14 +494,14 @@ func (d *Device) Sync() (*Result, error) {
 
 	// 4. Bring the worktree to the merged state, then move our head.
 	if cur != d.head {
-		if res.Changed, err = d.apply(localFiles, stats, cur); err != nil {
+		if res.Changed, err = d.apply(files, stats, cur); err != nil {
 			return nil, err
 		}
 	}
 
 	// 5. Publish: objects first, the head pointer last, so a reader never
 	// sees a head whose objects are missing.
-	if d.head != "" && heads[d.ID] != d.head {
+	if heads[d.ID] != d.head {
 		if err := d.push(d.head); err != nil {
 			return nil, err
 		}
