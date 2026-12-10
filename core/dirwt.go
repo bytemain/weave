@@ -55,30 +55,34 @@ func (w *DirWorktree) ReadFile(p string) ([]byte, error) { return os.ReadFile(w.
 
 // Apply writes every file to a temporary name and renames it into place, so
 // a reader sees the old or the new content of a file, never a torn one.
+// Files are written by several workers: flushing to disk is what takes the
+// time, and it runs in parallel.
 func (w *DirWorktree) Apply(write map[string][]byte, remove []string) error {
-	for p, data := range write {
-		dst := w.abs(p)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return err
+	paths := make(chan string)
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			var first error
+			for p := range paths {
+				if err := w.writeFile(p, write[p]); err != nil && first == nil {
+					first = err
+				}
+			}
+			errs <- first
+		}()
+	}
+	for p := range write {
+		paths <- p
+	}
+	close(paths)
+	var first error
+	for i := 0; i < 8; i++ {
+		if err := <-errs; err != nil && first == nil {
+			first = err
 		}
-		f, err := os.CreateTemp(filepath.Dir(dst), tmpPrefix+"*")
-		if err != nil {
-			return err
-		}
-		_, err = f.Write(data)
-		if err == nil {
-			err = f.Sync()
-		}
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err == nil {
-			err = os.Rename(f.Name(), dst)
-		}
-		if err != nil {
-			os.Remove(f.Name())
-			return err
-		}
+	}
+	if first != nil {
+		return first
 	}
 	for _, p := range remove {
 		if err := os.Remove(w.abs(p)); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -92,4 +96,29 @@ func (w *DirWorktree) Apply(write map[string][]byte, remove []string) error {
 		}
 	}
 	return nil
+}
+
+func (w *DirWorktree) writeFile(p string, data []byte) error {
+	dst := w.abs(p)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(dst), tmpPrefix+"*")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), dst)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+	}
+	return err
 }

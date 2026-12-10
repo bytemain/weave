@@ -556,6 +556,10 @@ func (d *Device) push(h Hash) error {
 	return d.Remote.Put(fmt.Sprintf("%s%016x-%s", headPrefix(d.ID), c.Gen, h[:12]), []byte(h))
 }
 
+// transfers bounds how many objects are in flight at once. On a real
+// network this, not CPU, decides how long a sync takes.
+const transfers = 16
+
 func copyCommit(from, to Objects, h Hash) error {
 	// Iterative over the commit chain to keep long histories off the stack.
 	var pending []Hash
@@ -581,62 +585,93 @@ func copyCommit(from, to Objects, h Hash) error {
 		stack = append(stack, c.Parents...)
 	}
 	// Oldest first: a commit is written only after its parents and tree.
-	for i := len(pending) - 1; i >= 0; i-- {
-		c, err := from.GetCommit(pending[i])
-		if err != nil {
-			return err
-		}
-		if err := copyTree(from, to, c.Tree); err != nil {
-			return err
-		}
-	}
-	// Commits are written in generation order so parents always land first.
 	type gc struct {
-		h   Hash
-		gen int64
+		h    Hash
+		gen  int64
+		tree Hash
 	}
 	var order []gc
 	for _, p := range pending {
-		c, _ := from.GetCommit(p)
-		order = append(order, gc{p, c.Gen})
+		c, err := from.GetCommit(p)
+		if err != nil {
+			return err
+		}
+		order = append(order, gc{p, c.Gen, c.Tree})
 	}
 	sort.Slice(order, func(i, j int) bool { return order[i].gen < order[j].gen })
+	cp := &copier{from: from, to: to, slots: make(chan struct{}, transfers)}
 	for _, e := range order {
-		if err := copyObject(from, to, e.h); err != nil {
+		if err := cp.tree(e.tree); err != nil {
+			return err
+		}
+		if err := cp.object(e.h); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func copyTree(from, to Objects, h Hash) error {
-	if ok, err := to.Has(h); err != nil || ok {
-		return err
-	}
-	t, err := from.GetTree(h)
-	if err != nil {
-		return err
-	}
-	for _, e := range t.Entries {
-		if e.Dir {
-			if err := copyTree(from, to, e.Hash); err != nil {
-				return err
-			}
-		} else if err := copyObject(from, to, e.Hash); err != nil {
-			return err
-		}
-	}
-	return copyObject(from, to, h)
+type copier struct {
+	from, to Objects
+	slots    chan struct{}
 }
 
-func copyObject(from, to Objects, h Hash) error {
-	if ok, err := to.Has(h); err != nil || ok {
+// io runs f while holding one transfer slot. Callers never wait for other
+// goroutines inside f, so slots cannot deadlock.
+func (c *copier) io(f func() error) error {
+	c.slots <- struct{}{}
+	defer func() { <-c.slots }()
+	return f()
+}
+
+// tree copies a tree: all children concurrently, then the tree object
+// itself, so an object present at the destination always means its whole
+// subgraph is present.
+func (c *copier) tree(h Hash) error {
+	var have bool
+	var t *Tree
+	err := c.io(func() (err error) {
+		if have, err = c.to.Has(h); err != nil || have {
+			return err
+		}
+		t, err = c.from.GetTree(h)
+		return err
+	})
+	if err != nil || have {
 		return err
 	}
-	data, err := from.Get(h)
-	if err != nil {
-		return err
+	errs := make(chan error, len(t.Entries))
+	for _, e := range t.Entries {
+		go func(e Entry) {
+			if e.Dir {
+				errs <- c.tree(e.Hash)
+			} else {
+				errs <- c.object(e.Hash)
+			}
+		}(e)
 	}
-	_, err = to.PutBlob(data)
-	return err
+	var first error
+	for range t.Entries {
+		if err := <-errs; err != nil && first == nil {
+			first = err
+		}
+	}
+	if first != nil {
+		return first
+	}
+	return c.object(h)
+}
+
+func (c *copier) object(h Hash) error {
+	return c.io(func() error {
+		if ok, err := c.to.Has(h); err != nil || ok {
+			return err
+		}
+		data, err := c.from.Get(h)
+		if err != nil {
+			return err
+		}
+		_, err = c.to.PutBlob(data)
+		return err
+	})
 }

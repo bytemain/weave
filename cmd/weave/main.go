@@ -50,7 +50,8 @@ func main() {
 		}}
 		// With WEAVE_PASSPHRASE set, everything sent to the remote is
 		// encrypted on this device first.
-		var rs store.Store = store.NewDir(*remote)
+		counted := &store.Counted{Store: store.NewDir(*remote)}
+		var rs store.Store = counted
 		if pass := os.Getenv("WEAVE_PASSPHRASE"); pass != "" {
 			sealed, err := store.OpenSealed(rs, pass)
 			if err != nil {
@@ -72,6 +73,10 @@ func main() {
 				fatal(err)
 			}
 			report(r)
+			if os.Getenv("WEAVE_STATS") != "" {
+				fmt.Fprintf(os.Stderr, "remote requests: get=%d put=%d has=%d list=%d\n",
+					counted.Gets.Load(), counted.Puts.Load(), counted.Hases.Load(), counted.Lists.Load())
+			}
 			return
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strings"
 )
 
 // Docs plugs the block CRDT into the sync engine (it implements
@@ -18,9 +20,35 @@ func (Docs) DocID(data []byte) string {
 	return blockID(root)
 }
 
+// A document's first batch is the document itself, stored under a name
+// ending in ".base": the engine already holds those bytes, so recording a
+// document costs no extra storage. Its operations are derived on demand,
+// the same on every device.
+const baseSuffix = ".base"
+
+func baseName(device string) string { return fmt.Sprintf("%016x-%s%s", 0, device, baseSuffix) }
+
 func setOf(batches map[string][]byte) (*Set, bool) {
 	s := NewSet()
-	for _, raw := range batches {
+	names := make([]string, 0, len(batches))
+	for name := range batches {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		raw := batches[name]
+		if strings.HasSuffix(name, baseSuffix) {
+			if len(name) < 17+len(baseSuffix) {
+				return nil, false
+			}
+			r := NewReplica(name[17 : len(name)-len(baseSuffix)])
+			b, err := r.Ingest(raw)
+			if err != nil {
+				return nil, false
+			}
+			s.Add(b)
+			continue
+		}
 		var b Batch
 		if json.Unmarshal(raw, &b) != nil {
 			return nil, false
@@ -31,6 +59,12 @@ func setOf(batches map[string][]byte) (*Set, bool) {
 }
 
 func (Docs) Record(device string, batches map[string][]byte, data []byte) (string, []byte, bool) {
+	if len(batches) == 0 {
+		if _, err := NewReplica(device).Ingest(data); err != nil {
+			return "", nil, false
+		}
+		return baseName(device), data, true
+	}
 	set, ok := setOf(batches)
 	if !ok {
 		return "", nil, false
