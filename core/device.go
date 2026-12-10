@@ -481,17 +481,20 @@ func (d *Device) remoteHeads() (map[string]Hash, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]Hash{}
+	latest := map[string]string{}
 	for _, k := range keys { // sorted: later generations overwrite earlier
-		parts := strings.Split(k, "/")
-		if len(parts) != 3 {
-			continue
+		if parts := strings.Split(k, "/"); len(parts) == 3 {
+			latest[parts[1]] = k
 		}
-		i := strings.IndexByte(parts[2], '-')
-		if i < 0 {
-			continue
+	}
+	out := map[string]Hash{}
+	for dev, k := range latest {
+		// The pointer's value is the commit hash; its name only orders it.
+		v, err := d.Remote.Get(k)
+		if err != nil {
+			return nil, err
 		}
-		out[parts[1]] = Hash(parts[2][i+1:])
+		out[dev] = Hash(v)
 	}
 	return out, nil
 }
@@ -512,7 +515,7 @@ func (d *Device) push(h Hash) error {
 	if err != nil {
 		return err
 	}
-	return d.Remote.Put(fmt.Sprintf("%s%016x-%s", headPrefix(d.ID), c.Gen, h), nil)
+	return d.Remote.Put(fmt.Sprintf("%s%016x-%s", headPrefix(d.ID), c.Gen, h[:12]), []byte(h))
 }
 
 func copyCommit(from, to Objects, h Hash) error {

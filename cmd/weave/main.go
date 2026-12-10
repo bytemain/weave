@@ -48,7 +48,17 @@ func main() {
 		wt := &core.DirWorktree{Root: *data, Ignore: func(p string) bool {
 			return strings.HasPrefix(p, ".siyuan/") && strings.HasSuffix(p, ".lock")
 		}}
-		d, err := core.NewDevice(*device, store.NewDir(*state), store.NewDir(*remote), wt)
+		// With WEAVE_PASSPHRASE set, everything sent to the remote is
+		// encrypted on this device first.
+		var rs store.Store = store.NewDir(*remote)
+		if pass := os.Getenv("WEAVE_PASSPHRASE"); pass != "" {
+			sealed, err := store.OpenSealed(rs, pass)
+			if err != nil {
+				fatal(err)
+			}
+			rs = sealed
+		}
+		d, err := core.NewDevice(*device, store.NewDir(*state), rs, wt)
 		if err != nil {
 			fatal(err)
 		}

@@ -220,3 +220,51 @@ func keys(m map[string][]byte) []string {
 	sort.Strings(out)
 	return out
 }
+
+// The whole engine works unchanged over an encrypted remote, and the remote
+// never holds a readable byte of the documents.
+func TestEngineOverEncryptedRemote(t *testing.T) {
+	raw := store.NewMem()
+	var devs []*core.Device
+	var wts []*core.MemWorktree
+	for i := 0; i < 2; i++ {
+		sealed, err := store.OpenSealed(raw, "s3cret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wt := core.NewMemWorktree()
+		d, err := core.NewDevice(fmt.Sprintf("dev%d", i), store.NewMem(), sealed, wt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Mergers = core.Mergers{Docs: map[string]core.DocMerger{".sy": Docs{}}}
+		devs, wts = append(devs, d), append(wts, wt)
+	}
+	sync := func(i int) {
+		t.Helper()
+		if _, err := devs[i].Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wts[0].Files["d.sy"] = mk("a:TOPSECRETone", "b:two")
+	sync(0)
+	sync(1)
+	wts[0].Files["d.sy"] = mk("a:TOPSECRETone!", "b:two")
+	wts[1].Files["d.sy"] = mk("a:TOPSECRETone", "b:two?")
+	sync(0)
+	sync(1)
+	sync(0)
+	if got, want := string(wts[0].Files["d.sy"]), string(mk("a:TOPSECRETone!", "b:two?")); got != want || string(wts[1].Files["d.sy"]) != want {
+		t.Fatalf("got %s / %s", got, wts[1].Files["d.sy"])
+	}
+	keys, _ := raw.List("")
+	for _, k := range keys {
+		v, _ := raw.Get(k)
+		if bytes.Contains(v, []byte("TOPSECRET")) || bytes.Contains(v, []byte("NodeText")) {
+			t.Fatalf("plaintext on the remote in %s", k)
+		}
+	}
+	if len(keys) < 10 {
+		t.Fatalf("remote holds only %d keys", len(keys))
+	}
+}
