@@ -11,7 +11,7 @@ import (
 // mutate applies random block edits to a real document and reports which
 // blocks it edited or added (those must survive any merge) and which it
 // deleted.
-func mutate(t *testing.T, rng *rand.Rand, data []byte, tag string) (out []byte, kept, deleted map[string]bool) {
+func mutate(t testing.TB, rng *rand.Rand, data []byte, tag string) (out []byte, kept, deleted map[string]bool) {
 	root, err := parse(data)
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +95,7 @@ func mutate(t *testing.T, rng *rand.Rand, data []byte, tag string) (out []byte, 
 	return render(root, data), kept, deleted
 }
 
-func ids(t *testing.T, data []byte) map[string]bool {
+func ids(t testing.TB, data []byte) map[string]bool {
 	d, err := extract(data)
 	if err != nil {
 		t.Fatalf("merged document is invalid: %v", err)

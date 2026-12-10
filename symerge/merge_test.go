@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func fixtures(t *testing.T) map[string][]byte {
+func fixtures(t testing.TB) map[string][]byte {
 	paths, _ := filepath.Glob("testdata/*.sy")
 	if len(paths) == 0 {
 		t.Fatal("no fixtures")
