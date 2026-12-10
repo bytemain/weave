@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // DirWorktree is a directory on disk.
@@ -13,6 +14,9 @@ type DirWorktree struct {
 	Root string
 	// Ignore reports paths (slash-separated, relative) to leave alone.
 	Ignore func(path string) bool
+
+	mu      sync.Mutex
+	written map[string]Stat
 }
 
 const tmpPrefix = ".weave-tmp-"
@@ -58,6 +62,9 @@ func (w *DirWorktree) ReadFile(p string) ([]byte, error) { return os.ReadFile(w.
 // Files are written by several workers: flushing to disk is what takes the
 // time, and it runs in parallel.
 func (w *DirWorktree) Apply(write map[string][]byte, remove []string) error {
+	w.mu.Lock()
+	w.written = nil
+	w.mu.Unlock()
 	paths := make(chan string)
 	errs := make(chan error, 8)
 	for i := 0; i < 8; i++ {
@@ -111,6 +118,16 @@ func (w *DirWorktree) writeFile(p string, data []byte) error {
 	if err == nil {
 		err = f.Sync()
 	}
+	// The stat is taken from the file we wrote, before it gets its name:
+	// whatever anyone does to the path afterwards shows as a difference.
+	if info, serr := f.Stat(); err == nil && serr == nil {
+		w.mu.Lock()
+		if w.written == nil {
+			w.written = map[string]Stat{}
+		}
+		w.written[p] = Stat{Size: info.Size(), MTime: info.ModTime().UnixNano()}
+		w.mu.Unlock()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -121,4 +138,14 @@ func (w *DirWorktree) writeFile(p string, data []byte) error {
 		os.Remove(f.Name())
 	}
 	return err
+}
+
+// Written returns the stats of the files the last Apply wrote, as they were
+// when written, and forgets them.
+func (w *DirWorktree) Written() map[string]Stat {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := w.written
+	w.written = nil
+	return out
 }

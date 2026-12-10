@@ -256,6 +256,7 @@ func (d *Device) apply(files Files, stats map[string]Stat, to Hash) (int, error)
 		if err := d.WT.Apply(write, remove); err != nil {
 			return 0, err
 		}
+		d.noteApplied(diff)
 	}
 	if err := d.setHead(to); err != nil {
 		return 0, err
@@ -267,6 +268,37 @@ func (d *Device) apply(files Files, stats map[string]Stat, to Hash) (int, error)
 		return 0, nil
 	}
 	return len(diff), d.Local.S.Delete(localPendingKey)
+}
+
+// noteApplied records the files an apply just wrote in the stat cache, so
+// the next scan does not read them all back. Only stats taken from the
+// written files themselves are used: a file edited right after the apply
+// has a different stat and is read again. It is an optimisation only; on
+// any error the cache is left alone.
+func (d *Device) noteApplied(diff map[string]Change) {
+	wt, ok := d.WT.(interface{ Written() map[string]Stat })
+	if !ok {
+		return
+	}
+	written := wt.Written()
+	if len(written) < 64 {
+		return
+	}
+	index := map[string]indexEntry{}
+	if data, err := d.Local.S.Get(localIndexKey); err == nil {
+		json.Unmarshal(data, &index)
+	}
+	for p, c := range diff {
+		st, ok := written[p]
+		if c.To == "" || !ok {
+			delete(index, p)
+			continue
+		}
+		index[p] = indexEntry{Stat: st, Hash: c.To}
+	}
+	if data, err := json.Marshal(index); err == nil {
+		d.Local.S.Put(localIndexKey, data)
+	}
 }
 
 // recoverPending finishes an apply that a crash interrupted. Files that are
@@ -541,12 +573,12 @@ func (d *Device) remoteHeads() (map[string]Hash, error) {
 // stored children first, so an object present locally means its whole
 // subgraph is present and the walk can stop there.
 func (d *Device) fetch(h Hash) error {
-	return copyCommit(Objects{d.Remote}, d.Local, h)
+	return copyCommit(Objects{d.Remote}, d.Local, d.Local, h)
 }
 
 // push is fetch in the other direction, followed by the head pointer.
 func (d *Device) push(h Hash) error {
-	if err := copyCommit(d.Local, Objects{d.Remote}, h); err != nil {
+	if err := copyCommit(d.Local, Objects{d.Remote}, d.Local, h); err != nil {
 		return err
 	}
 	c, err := d.Local.GetCommit(h)
@@ -560,7 +592,10 @@ func (d *Device) push(h Hash) error {
 // network this, not CPU, decides how long a sync takes.
 const transfers = 16
 
-func copyCommit(from, to Objects, h Hash) error {
+// copyCommit copies commit h and everything it needs from one store to the
+// other. local is whichever of the two is on this device: what both sides
+// already share is read there, not over the network.
+func copyCommit(from, to, local Objects, h Hash) error {
 	// Iterative over the commit chain to keep long histories off the stack.
 	var pending []Hash
 	stack := []Hash{h}
@@ -589,6 +624,7 @@ func copyCommit(from, to Objects, h Hash) error {
 		h    Hash
 		gen  int64
 		tree Hash
+		base Hash // first parent commit, if any
 	}
 	var order []gc
 	for _, p := range pending {
@@ -596,12 +632,26 @@ func copyCommit(from, to Objects, h Hash) error {
 		if err != nil {
 			return err
 		}
-		order = append(order, gc{p, c.Gen, c.Tree})
+		e := gc{h: p, gen: c.Gen, tree: c.Tree}
+		if len(c.Parents) > 0 {
+			e.base = c.Parents[0]
+		}
+		order = append(order, e)
 	}
 	sort.Slice(order, func(i, j int) bool { return order[i].gen < order[j].gen })
-	cp := &copier{from: from, to: to, slots: make(chan struct{}, transfers)}
+	cp := &copier{from: from, to: to, local: local, slots: make(chan struct{}, transfers)}
 	for _, e := range order {
-		if err := cp.tree(e.tree); err != nil {
+		// Every parent is at the destination by now, so only what differs
+		// from a parent's tree can be missing.
+		var base Hash
+		if e.base != "" {
+			pc, err := local.GetCommit(e.base)
+			if err != nil {
+				return err
+			}
+			base = pc.Tree
+		}
+		if err := cp.treeFrom(e.tree, base); err != nil {
 			return err
 		}
 		if err := cp.object(e.h); err != nil {
@@ -613,6 +663,7 @@ func copyCommit(from, to Objects, h Hash) error {
 
 type copier struct {
 	from, to Objects
+	local    Objects
 	slots    chan struct{}
 }
 
@@ -652,6 +703,56 @@ func (c *copier) tree(h Hash) error {
 	}
 	var first error
 	for range t.Entries {
+		if err := <-errs; err != nil && first == nil {
+			first = err
+		}
+	}
+	if first != nil {
+		return first
+	}
+	return c.object(h)
+}
+
+// treeFrom copies tree h given that tree base is already complete at the
+// destination: entries the two share are skipped without asking.
+func (c *copier) treeFrom(h, base Hash) error {
+	if h == base {
+		return nil
+	}
+	if base == "" {
+		return c.tree(h)
+	}
+	t, err := c.from.GetTree(h)
+	if err != nil {
+		return err
+	}
+	bt, err := c.local.GetTree(base)
+	if err != nil {
+		return err
+	}
+	known := make(map[string]Entry, len(bt.Entries))
+	for _, e := range bt.Entries {
+		known[e.Name] = e
+	}
+	var todo []func() error
+	for _, e := range t.Entries {
+		e, b := e, known[e.Name]
+		switch {
+		case b.Hash == e.Hash && b.Dir == e.Dir:
+		case e.Dir && b.Dir:
+			todo = append(todo, func() error { return c.treeFrom(e.Hash, b.Hash) })
+		case e.Dir:
+			todo = append(todo, func() error { return c.tree(e.Hash) })
+		default:
+			todo = append(todo, func() error { return c.object(e.Hash) })
+		}
+	}
+	errs := make(chan error, len(todo))
+	for _, f := range todo {
+		go func(f func() error) { errs <- f() }(f)
+	}
+	var first error
+	for range todo {
 		if err := <-errs; err != nil && first == nil {
 			first = err
 		}
