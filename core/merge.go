@@ -7,9 +7,11 @@ import (
 
 // ContentMerger merges two versions of one file that both changed since
 // base (base is nil when the file did not exist there). first is the version
-// that wins ties. It returns ok=false when it cannot merge, and must give
-// the same bytes on every device for the same three inputs.
-type ContentMerger func(base, first, second []byte) (merged []byte, ok bool)
+// that wins ties. It returns ok=false when it cannot merge, and lossy=true
+// when it merged but had to drop part of second (the engine then records
+// second's version as a Loser). It must give the same bytes on every device
+// for the same three inputs.
+type ContentMerger func(base, first, second []byte) (merged []byte, lossy, ok bool)
 
 // Mergers maps a file extension (".sy") to its merger.
 type Mergers map[string]ContentMerger
@@ -71,7 +73,7 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 		case s == "":
 			res = f
 		default:
-			merged, ok, err := o.mergeContent(mergers[path.Ext(p)], b, f, s)
+			merged, lossy, ok, err := o.mergeContent(mergers[path.Ext(p)], b, f, s)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -79,6 +81,8 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 				res = merged
 			} else {
 				res = f
+			}
+			if !ok || lossy {
 				losers = append(losers, Loser{Path: p, Hash: s, From: second.commit})
 			}
 		}
@@ -89,31 +93,31 @@ func (o Objects) mergeFiles(base Files, x, y side, mergers Mergers) (Files, []Lo
 	return out, losers, nil
 }
 
-func (o Objects) mergeContent(m ContentMerger, b, f, s Hash) (Hash, bool, error) {
+func (o Objects) mergeContent(m ContentMerger, b, f, s Hash) (Hash, bool, bool, error) {
 	if m == nil {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	var baseData []byte
 	var err error
 	if b != "" {
 		if baseData, err = o.Get(b); err != nil {
-			return "", false, err
+			return "", false, false, err
 		}
 	}
 	fd, err := o.Get(f)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	sd, err := o.Get(s)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
-	merged, ok := m(baseData, fd, sd)
+	merged, lossy, ok := m(baseData, fd, sd)
 	if !ok {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	h, err := o.PutBlob(merged)
-	return h, true, err
+	return h, lossy, true, err
 }
 
 // baseFiles returns the file set two commits should be merged against. With
