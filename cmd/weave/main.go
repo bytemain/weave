@@ -54,7 +54,7 @@ func main() {
 		}
 		d.Mergers = core.Mergers{
 			Docs:    map[string]core.DocMerger{".sy": symerge.Docs{}},
-			Content: map[string]core.ContentMerger{".sy": symerge.Merge},
+			Content: map[string]core.ContentMerger{".sy": symerge.Merge, ".json": symerge.MergeJSON},
 		}
 		if os.Args[1] == "sync" {
 			r, err := d.Sync()

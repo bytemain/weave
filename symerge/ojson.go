@@ -181,15 +181,15 @@ func (v *value) String() string {
 	return buf.String()
 }
 
-// render writes the document compact or tab-indented, as SiYuan stores it.
-func (v *value) render(indent bool) []byte {
+// render writes the document compact, or indented with the given unit.
+func (v *value) render(indent string) []byte {
 	var buf bytes.Buffer
 	v.compact(&buf)
-	if !indent {
+	if indent == "" {
 		return buf.Bytes()
 	}
 	var out bytes.Buffer
-	if err := json.Indent(&out, buf.Bytes(), "", "\t"); err != nil {
+	if err := json.Indent(&out, buf.Bytes(), "", indent); err != nil {
 		return buf.Bytes()
 	}
 	return out.Bytes()

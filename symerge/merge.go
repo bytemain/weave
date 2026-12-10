@@ -473,18 +473,39 @@ func (m *merger) sequence(id string, members []string) ([]string, bool) {
 		}
 		return out
 	}
-	fl, sl, bl := filter(fb), filter(sb), filter(bb)
-	skeleton, other := fl, sl
-	// When first did not reorder what both still have, second's order is
-	// the only new information: follow it.
-	if fb == nil || (sb != nil && equalOrder(restrict(fl, inB), restrict(bl, inF))) {
-		skeleton, other = sl, fl
-	}
-	res := append([]string{}, skeleton...)
+	res := mergeOrder(filter(bb), filter(fb), filter(sb), fb != nil, sb != nil)
 	have := map[string]bool{}
 	for _, k := range res {
 		have[k] = true
 	}
+	for _, k := range members { // placed here by a fallback: append in ID order
+		if !have[k] {
+			res = append(res, k)
+			have[k] = true
+		}
+	}
+	return res, true
+}
+
+// mergeOrder merges two orderings of (mostly) the same keys. The lists hold
+// only keys that survive the merge. first's order is the skeleton, unless
+// first left the order of what base had untouched, in which case second's
+// order is the only new information. Keys the skeleton lacks are inserted
+// after the key they followed on their own side.
+func mergeOrder(bl, fl, sl []string, hasFirst, hasSecond bool) []string {
+	set := func(l []string) map[string]bool {
+		m := map[string]bool{}
+		for _, k := range l {
+			m[k] = true
+		}
+		return m
+	}
+	skeleton, other := fl, sl
+	if !hasFirst || (hasSecond && equalOrder(restrict(fl, set(bl)), restrict(bl, set(fl)))) {
+		skeleton, other = sl, fl
+	}
+	res := append([]string{}, skeleton...)
+	have := set(res)
 	anchor := -1 // index in res after which the next missing key goes
 	for _, k := range other {
 		if have[k] {
@@ -500,13 +521,7 @@ func (m *merger) sequence(id string, members []string) ([]string, bool) {
 		have[k] = true
 		anchor++
 	}
-	for _, k := range members { // placed here by a fallback: append in ID order
-		if !have[k] {
-			res = append(res, k)
-			have[k] = true
-		}
-	}
-	return res, true
+	return res
 }
 
 func restrict(seq []string, set map[string]bool) []string {
@@ -531,10 +546,20 @@ func equalOrder(a, b []string) bool {
 	return true
 }
 
-// render writes v in the style of like: indented or compact, with or without
-// a final newline.
+// render writes v in the style of like: the same indentation unit (tabs
+// for documents, spaces for databases, none for compact files), with or
+// without a final newline.
 func render(v *value, like []byte) []byte {
-	out := v.render(bytes.Contains(like, []byte("\n\t")))
+	indent := ""
+	if i := bytes.IndexByte(like, '\n'); i >= 0 {
+		rest := like[i+1:]
+		n := 0
+		for n < len(rest) && (rest[n] == ' ' || rest[n] == '\t') {
+			n++
+		}
+		indent = string(rest[:n])
+	}
+	out := v.render(indent)
 	if bytes.HasSuffix(like, []byte("\n")) {
 		out = append(out, '\n')
 	}

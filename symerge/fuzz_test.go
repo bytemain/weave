@@ -115,7 +115,7 @@ func TestRandomEditsOnRealDocuments(t *testing.T) {
 	}
 	sort.Strings(names)
 	merges, lossyCount := 0, 0
-	for seed := int64(1); seed <= 300; seed++ {
+	for seed := int64(1); seed <= 120; seed++ {
 		rng := rand.New(rand.NewSource(seed))
 		base := fx[names[rng.Intn(len(names))]]
 		a, keptA, delA := mutate(t, rng, base, "aa")

@@ -57,8 +57,8 @@ operations.
 - [ ] carry the op batches on the relay itself, for delivery before upload
 - [x] text inside a block: concurrent edits merge character by character; a true collision keeps the later edit and flags the block
 - [ ] formatting-aware rich text merge (styled spans are single tokens today)
-- [ ] same document moved on one side and edited on the other (path vs ID)
-- [ ] attribute view (database) row/cell merge
+- [x] a document moved on one device and edited on another: the edit follows the move
+- [x] databases (attribute views) and other JSON: keyed three-way merge by row, cell, column, view
 - [ ] op-set compaction once all devices have seen a prefix
 - [ ] content-defined chunking, packs, Merkle-descending diff and transfer
 - [ ] encryption
