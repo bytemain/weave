@@ -163,13 +163,27 @@ func (v *value) compact(buf *bytes.Buffer) {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			k, _ := marshalNoEscape(v.keys[i])
-			buf.Write(k)
+			writeKey(buf, v.keys[i])
 			buf.WriteByte(':')
 			c.compact(buf)
 		}
 		buf.WriteByte('}')
 	}
+}
+
+// writeKey writes an object key as JSON. Plain ASCII keys, which is nearly
+// all of them, need no encoder.
+func writeKey(buf *bytes.Buffer, k string) {
+	for i := 0; i < len(k); i++ {
+		if c := k[i]; c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
+			enc, _ := marshalNoEscape(k)
+			buf.Write(enc)
+			return
+		}
+	}
+	buf.WriteByte('"')
+	buf.WriteString(k)
+	buf.WriteByte('"')
 }
 
 func (v *value) String() string {
